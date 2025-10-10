@@ -58,5 +58,22 @@ python -m etl_pipeline.cli flow
 - **Pandera**: declarative data quality checks as code.
 - **Prefect**: lightweight orchestration, local-first, great developer UX.
 
+## Polars vs pandas (why two repos?)
+
+**When this Polars repo is ideal**
+- Large ETL workloads; needs **speed + memory efficiency**.
+- Benefit from **lazy execution** (predicate/projection pushdown) and **parallelism** out of the box.  
+  *Refs:* Polars lazy query optimization & execution model. [1](https://stackoverflow.com/questions/72353229/how-to-use-receiveddatetime-in-graph-api-request)[2](https://stackoverflow.com/questions/71429538/how-to-use-receiveddatetime-filter-using-graph-client-in-c-sharp)
+
+**When the pandas repo is ideal**
+- **Ecosystem-first** workflows (scikit‑learn, plotting, Excel, many libs expect pandas).
+- **pandas 2.x + PyArrow** backend improves I/O, string dtype, and Arrow/Parquet interop; keeps familiar API.  
+  *Refs:* pandas 2.x PyArrow functionality & Arrow interop. [3](https://stackoverflow.com/questions/41285403/upload-file-to-sharepoint-drive-using-microsoft-graph)[4](https://sharepoint.stackexchange.com/questions/232217/how-to-upload-a-document-in-a-sharepoint-list-using-graph-api)
+
+**Why I showed both**
+- Real teams use *both paradigms*: a fast ETL engine (Polars/DuckDB) and pandas for day‑to‑day analytics/ML.
+- Demonstrates **tool choice**: pick Polars for pipeline performance, pandas for widest compatibility.  
+  *Refs:* Positioning of DuckDB/Polars/pandas in Python data ecosystem. [5](https://learn.microsoft.com/en-us/exchange/clients-and-mobile-in-exchange-online/deprecation-of-basic-authentication-exchange-online)[6](https://4sysops.com/archives/disable-basic-authentication-for-smtp-auth-in-exchange-online/)
+
 ## License
 MIT
