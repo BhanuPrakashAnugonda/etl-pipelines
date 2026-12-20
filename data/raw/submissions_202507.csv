@@ -1,2 +1,0 @@
-submission_id,supplier_id,trust_id,period,deadline,submitted_at,status,metric_value
-202507-01-01,1,1,202507,2025-07-12 09:00:00,2025-07-11 10:00:00,on_time,1000.0

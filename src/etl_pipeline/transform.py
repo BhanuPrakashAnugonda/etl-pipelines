@@ -1,104 +1,399 @@
-
 """
 transform.py
 ------------
-Transform raw CSVs with **Polars** into curated, partitioned Parquet tables.
-We create simple star-schema style outputs: dim_supplier, dim_trust, fact_submissions, and an agg table.
+Transform raw Pharma social-listening CSVs with **Polars** into curated,
+partitioned Parquet tables with incremental watermarking and DLQ/quarantine.
 """
 from __future__ import annotations
+
+from datetime import datetime, timezone
 from pathlib import Path
+import shutil
+import time
 import polars as pl
+
+from .audit import get_logger, log_event, new_run_id
 from .config import settings
+from .watermark import is_unchanged, load_watermarks
 
-RAW = settings.data_raw
-PROC = settings.data_processed
-PROC.mkdir(parents=True, exist_ok=True)
+OPTIONAL_STR_COLS = [
+    "name",
+    "username",
+    "bio",
+    "location",
+    "hashtag",
+    "mentions",
+    "clean_tweet",
+    "image_text",
+    "tweet_type",
+    "tweet_pull_query_keyword",
+]
+
+METRIC_COLS = [
+    "likes_count",
+    "retweet_count",
+    "reply_count",
+    "quote_count",
+    "views_count",
+    "followers_count",
+    "following_count",
+]
+
+FACT_COLS = [
+    "tweet_id",
+    "author_id",
+    "created_at",
+    "tweet_date",
+    "year",
+    "month",
+    "tweet_type",
+    "tweet_pull_query_keyword",
+    "tweet_text",
+    "clean_tweet",
+    "hashtag",
+    "mentions",
+    "image_text",
+    "likes_count",
+    "retweet_count",
+    "reply_count",
+    "quote_count",
+    "views_count",
+    "total_engagement",
+]
+
+AUTHOR_COLS = [
+    "author_id",
+    "username",
+    "name",
+    "bio",
+    "verified",
+    "location",
+    "followers_count",
+    "following_count",
+]
+
+QUARANTINE_COLS = [
+    "dataset",
+    "tweet_id",
+    "author_id",
+    "raw_date",
+    "tweet_text",
+    "quarantine_reason",
+    "quarantined_at",
+]
 
 
-def _read_suppliers() -> pl.DataFrame:
-    return pl.read_csv(RAW / "suppliers.csv").with_columns(
-        pl.col("onboarded_date").str.strptime(pl.Date, strict=False)
+def _split_valid_and_quarantine(
+    path: Path, min_created_at: datetime | None = None
+) -> tuple[pl.DataFrame, pl.DataFrame]:
+    """Read a raw CSV lazily, route invalid rows to quarantine, and normalize valid rows."""
+    dataset = path.stem
+    lf = pl.scan_csv(
+        path,
+        infer_schema_length=1000,
+        ignore_errors=True,
+        try_parse_dates=False,
+    )
+    schema = lf.collect_schema()
+
+    missing_exprs = [
+        pl.lit(None).cast(pl.Utf8).alias(col)
+        for col in OPTIONAL_STR_COLS
+        if col not in schema
+    ]
+    if missing_exprs:
+        lf = lf.with_columns(missing_exprs)
+
+    raw_metric_exprs = [
+        (
+            pl.col(col).cast(pl.Int64, strict=False).alias(f"_raw_{col}")
+            if col in schema
+            else pl.lit(0).cast(pl.Int64).alias(f"_raw_{col}")
+        )
+        for col in METRIC_COLS
+    ]
+
+    metric_exprs = [
+        pl.col(f"_raw_{col}").fill_null(0).alias(col)
+        for col in METRIC_COLS
+    ]
+
+    verified_expr = (
+        pl.col("verified")
+        .cast(pl.Utf8)
+        .str.to_lowercase()
+        .is_in(["true", "1", "yes"])
+        .fill_null(False)
+        .alias("verified")
+        if "verified" in schema
+        else pl.lit(False).alias("verified")
     )
 
+    staged = lf.with_columns(
+        [
+            pl.lit(dataset).alias("dataset"),
+            pl.col("tweet_id").cast(pl.Utf8),
+            pl.col("author_id").cast(pl.Utf8),
+            pl.col("date").cast(pl.Utf8).alias("raw_date"),
+            pl.col("date")
+            .cast(pl.Utf8)
+            .str.slice(0, 19)
+            .str.strptime(pl.Datetime, "%Y-%m-%dT%H:%M:%S", strict=False)
+            .alias("created_at"),
+            verified_expr,
+            *raw_metric_exprs,
+        ]
+    )
 
-def _read_trusts() -> pl.DataFrame:
-    return pl.read_csv(RAW / "trusts.csv")
+    if min_created_at is not None:
+        staged = staged.filter(
+            pl.col("created_at").is_null() | (pl.col("created_at") > pl.lit(min_created_at))
+        )
 
+    neg_checks = [
+        (pl.col(f"_raw_{c}") < 0).fill_null(False)
+        for c in ["likes_count", "retweet_count", "reply_count", "quote_count", "views_count", "followers_count"]
+    ]
+    any_negative = neg_checks[0]
+    for cond in neg_checks[1:]:
+        any_negative = any_negative | cond
 
-def _read_submissions() -> pl.DataFrame:
-    files = sorted(RAW.glob("submissions_*.csv"))
-    if not files:
-        return pl.DataFrame()
-    df = pl.concat([pl.read_csv(f) for f in files], how="diagonal_relaxed")
-    # Types & derived columns
-    df = df.with_columns([
-        pl.col("deadline").str.strptime(pl.Datetime, strict=False),
-        pl.col("submitted_at").str.strptime(pl.Datetime, strict=False),
-        pl.col("period").cast(pl.Utf8),
-        pl.col("year").str.strptime(pl.Int32).fill_null(
-            pl.col("period").str.slice(0,4).cast(pl.Int32)
-        ),
-        pl.col("month").fill_null(
-            pl.col("period").str.slice(4,2).cast(pl.Int8)
-        ),
-    ]).with_columns([
-        # derive quarter from month
-        ((pl.col("month") - 1) // 3 + 1).alias("quarter")
-    ])
-    return df
+    staged = staged.with_columns(
+        pl.when(pl.col("tweet_id").is_null() | (pl.col("tweet_id").str.strip_chars() == ""))
+        .then(pl.lit("missing_tweet_id"))
+        .when(pl.col("author_id").is_null() | (pl.col("author_id").str.strip_chars() == ""))
+        .then(pl.lit("missing_author_id"))
+        .when(pl.col("tweet_text").is_null() | (pl.col("tweet_text").str.strip_chars() == ""))
+        .then(pl.lit("missing_tweet_text"))
+        .when(pl.col("created_at").is_null())
+        .then(pl.lit("invalid_date"))
+        .when(any_negative)
+        .then(pl.lit("negative_metric"))
+        .otherwise(pl.lit(None).cast(pl.Utf8))
+        .alias("quarantine_reason")
+    ).collect()
 
+    now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
+    quarantine_df = (
+        staged.filter(pl.col("quarantine_reason").is_not_null())
+        .with_columns(pl.lit(now_utc).alias("quarantined_at"))
+        .select(QUARANTINE_COLS)
+    )
 
-def build_dimensions() -> tuple[pl.DataFrame, pl.DataFrame]:
-    dim_supplier = _read_suppliers().select([
-        pl.col("supplier_id").cast(pl.Int32),
-        pl.col("supplier_name"),
-        pl.col("onboarded_date")
-    ]).unique()
+    valid_df = (
+        staged.filter(pl.col("quarantine_reason").is_null())
+        .with_columns(metric_exprs)
+        .with_columns(
+            [
+                pl.col("created_at").dt.date().alias("tweet_date"),
+                pl.col("created_at").dt.year().alias("year"),
+                pl.col("created_at").dt.month().alias("month"),
+                (
+                    pl.col("likes_count")
+                    + pl.col("retweet_count")
+                    + pl.col("reply_count")
+                    + pl.col("quote_count")
+                ).alias("total_engagement"),
+            ]
+        )
+        .unique(subset=["dataset", "tweet_id"], keep="first")
+        .select(["dataset", *FACT_COLS, *[c for c in AUTHOR_COLS if c != "author_id"]])
+    )
 
-    dim_trust = _read_trusts().select([
-        pl.col("trust_id").cast(pl.Int32),
-        pl.col("trust_name"),
-        pl.col("region")
-    ]).unique()
-
-    dim_supplier.write_parquet(PROC / "dim_supplier.parquet")
-    dim_trust.write_parquet(PROC / "dim_trust.parquet")
-    return dim_supplier, dim_trust
-
-
-def build_fact_and_aggs() -> tuple[pl.DataFrame, pl.DataFrame]:
-    subs = _read_submissions()
-    if subs.height == 0:
-        return pl.DataFrame(), pl.DataFrame()
-
-    fact = subs.select([
-        pl.col("submission_id"),
-        pl.col("supplier_id").cast(pl.Int32),
-        pl.col("trust_id").cast(pl.Int32),
-        pl.col("year"), pl.col("quarter"), pl.col("month"), pl.col("period"),
-        pl.col("deadline"), pl.col("submitted_at"), pl.col("status"),
-        pl.col("metric_value")
-    ])
-
-    # Partitioned Parquet for analytics (year/quarter)
-    for (y, q), part in fact.group_by(["year", "quarter"], maintain_order=True):
-        out_dir = PROC / f"fact_submissions/year={y}/quarter={q}"
-        out_dir.mkdir(parents=True, exist_ok=True)
-        part.write_parquet(out_dir / "part.parquet")
-
-    # Simple KPI aggregation per supplier/trust/period
-    agg = fact.group_by(["year", "quarter", "supplier_id", "trust_id"]).agg([
-        pl.len().alias("rows"),
-        pl.col("metric_value").mean().round(2).alias("avg_metric"),
-        (pl.col("status") == "on_time").sum().alias("on_time_count"),
-        (pl.col("status") == "late").sum().alias("late_count"),
-        ((pl.col("status") == "on_time").sum() / pl.len()).round(3).alias("on_time_rate")
-    ])
-    agg.write_parquet(PROC / "agg_kpis.parquet")
-
-    return fact, agg
+    return valid_df, quarantine_df
 
 
-def run_transform() -> None:
-    build_dimensions()
-    build_fact_and_aggs()
+def run_transform(
+    tables: list[str] | None = None,
+    raw_dir: Path | None = None,
+    proc_dir: Path | None = None,
+    duckdb_path: Path | None = None,
+    full_refresh: bool = False,
+    run_id: str | None = None,
+    log_path: Path | None = None,
+) -> list[str]:
+    """Transform configured CSVs incrementally (or full-refresh) into Parquet, deltas, and quarantine."""
+    active_run_id = run_id or new_run_id()
+    logger = get_logger(log_path)
+    src_dir = raw_dir or settings.data_raw
+    out_root = proc_dir or settings.data_processed
+    out_root.mkdir(parents=True, exist_ok=True)
+
+    staging_dir = out_root / "staging"
+    if staging_dir.exists():
+        shutil.rmtree(staging_dir)
+    staging_dir.mkdir(parents=True, exist_ok=True)
+
+    quarantine_dir = out_root / "quarantine"
+    quarantine_dir.mkdir(parents=True, exist_ok=True)
+
+    target_tables = tables if tables is not None else settings.pharma_tables
+    watermarks = {} if full_refresh else load_watermarks(src_dir, target_tables, duckdb_path)
+
+    manifest_rows: list[dict[str, object]] = []
+    audit_rows: list[dict[str, object]] = []
+    dataset_rows: list[dict[str, object]] = []
+    author_frames: list[pl.DataFrame] = []
+    agg_frames: list[pl.DataFrame] = []
+    updated_datasets: list[str] = []
+
+    for name in target_tables:
+        path = src_dir / name
+        if not path.exists():
+            raise FileNotFoundError(f"Missing raw CSV: {path}")
+
+        dataset = path.stem
+        wm = watermarks.get(dataset)
+        t0 = time.perf_counter()
+        started_at = datetime.now(timezone.utc).replace(tzinfo=None)
+
+        if not full_refresh and is_unchanged(path, wm):
+            finished_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            duration_ms = int((time.perf_counter() - t0) * 1000)
+            print(f"[SKIP transform] {name} (unchanged)")
+            log_event(logger, active_run_id, "transform", "skipped_unchanged", dataset=dataset, source_file=str(path))
+            audit_rows.append(
+                {
+                    "run_id": active_run_id,
+                    "stage": "transform",
+                    "dataset": dataset,
+                    "source_file": str(path),
+                    "status": "SKIPPED",
+                    "rows_read": 0,
+                    "rows_valid": 0,
+                    "rows_quarantined": 0,
+                    "started_at": started_at,
+                    "finished_at": finished_at,
+                    "duration_ms": duration_ms,
+                    "error_message": None,
+                }
+            )
+            continue
+
+        min_ts = None if (full_refresh or wm is None) else wm.last_created_at
+        df, q_df = _split_valid_and_quarantine(path, min_created_at=min_ts)
+        finished_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        duration_ms = int((time.perf_counter() - t0) * 1000)
+        st = path.stat()
+        max_ts = df["created_at"].max() if df.height > 0 else (wm.last_created_at if wm else None)
+
+        if q_df.height > 0:
+            print(f"[QUARANTINE] {name}: {q_df.height:,} bad rows routed to DLQ")
+            log_event(
+                logger,
+                active_run_id,
+                "transform",
+                "quarantined_rows",
+                dataset=dataset,
+                quarantined=q_df.height,
+            )
+            q_df.write_parquet(staging_dir / f"{dataset}_quarantine.parquet")
+            q_out = quarantine_dir / f"{dataset}_quarantine.parquet"
+            if not full_refresh and q_out.exists():
+                existing_q = pl.read_parquet(q_out)
+                pl.concat([existing_q, q_df], how="vertical_relaxed").write_parquet(q_out)
+            else:
+                q_df.write_parquet(q_out)
+
+        manifest_rows.append(
+            {
+                "run_id": active_run_id,
+                "dataset": dataset,
+                "file_name": name,
+                "source_file": str(path),
+                "file_size_bytes": st.st_size,
+                "file_mtime_ns": st.st_mtime_ns,
+                "delta_rows": df.height,
+                "quarantine_rows": q_df.height,
+                "max_created_at": max_ts,
+            }
+        )
+        audit_rows.append(
+            {
+                "run_id": active_run_id,
+                "stage": "transform",
+                "dataset": dataset,
+                "source_file": str(path),
+                "status": "SUCCESS",
+                "rows_read": df.height + q_df.height,
+                "rows_valid": df.height,
+                "rows_quarantined": q_df.height,
+                "started_at": started_at,
+                "finished_at": finished_at,
+                "duration_ms": duration_ms,
+                "error_message": None,
+            }
+        )
+        log_event(
+            logger,
+            active_run_id,
+            "transform",
+            "dataset_processed",
+            dataset=dataset,
+            source_file=str(path),
+            rows_valid=df.height,
+            rows_quarantined=q_df.height,
+            duration_ms=duration_ms,
+        )
+
+        if df.height == 0:
+            print(f"[NO NEW ROWS] {name}")
+            continue
+
+        updated_datasets.append(dataset)
+        print(f"[DELTA] {name}: {df.height:,} new/updated rows")
+
+        df.write_parquet(staging_dir / f"{dataset}_delta.parquet")
+
+        part_dir = out_root / f"fact_tweets/dataset={dataset}"
+        part_dir.mkdir(parents=True, exist_ok=True)
+        part_file = part_dir / "part.parquet"
+        fact_df = df.select(FACT_COLS)
+        if not full_refresh and part_file.exists():
+            existing = pl.read_parquet(part_file)
+            fact_df = pl.concat([existing, fact_df], how="vertical_relaxed").unique(
+                subset=["tweet_id"], keep="last"
+            )
+        fact_df.write_parquet(part_file)
+
+        if full_refresh:
+            summary = fact_df.select(
+                pl.len().alias("row_count"),
+                pl.col("author_id").n_unique().alias("unique_authors"),
+                pl.col("tweet_date").min().alias("min_date"),
+                pl.col("tweet_date").max().alias("max_date"),
+            ).to_dicts()[0]
+            dataset_rows.append({"dataset": dataset, **summary})
+            author_frames.append(df.select(AUTHOR_COLS).unique(subset=["author_id"], keep="last"))
+            agg_frames.append(
+                fact_df.with_columns(pl.lit(dataset).alias("dataset"))
+                .group_by(["dataset", "tweet_date"])
+                .agg(
+                    [
+                        pl.len().alias("tweet_count"),
+                        pl.col("author_id").n_unique().alias("unique_authors"),
+                        pl.col("likes_count").sum().alias("total_likes"),
+                        pl.col("retweet_count").sum().alias("total_retweets"),
+                        pl.col("reply_count").sum().alias("total_replies"),
+                        pl.col("quote_count").sum().alias("total_quotes"),
+                        pl.col("views_count").sum().alias("total_views"),
+                        pl.col("total_engagement").mean().round(2).alias("avg_engagement"),
+                    ]
+                )
+            )
+
+    if manifest_rows:
+        pl.DataFrame(manifest_rows).write_parquet(staging_dir / "manifest.parquet")
+    if audit_rows:
+        pl.DataFrame(audit_rows).write_parquet(staging_dir / "audit.parquet")
+
+    if full_refresh and dataset_rows:
+        pl.DataFrame(dataset_rows).write_parquet(out_root / "dim_dataset.parquet")
+        pl.concat(author_frames, how="vertical_relaxed").unique(
+            subset=["author_id"], keep="last"
+        ).write_parquet(out_root / "dim_author.parquet")
+        pl.concat(agg_frames, how="vertical_relaxed").sort(
+            ["dataset", "tweet_date"]
+        ).write_parquet(out_root / "agg_daily_kpis.parquet")
+
+    return updated_datasets

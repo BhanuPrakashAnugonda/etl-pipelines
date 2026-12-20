@@ -1,0 +1,31 @@
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Python bytecode & packaging artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# Tooling & IDE caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.ipynb_checkpoints/
+.vscode/
+
+# Data lake, raw dumps, warehouse & logs
+data/raw/*.csv
+data/raw/*.xlsx
+data/raw/*.gz
+data/processed/
+data/warehouse/
+*.duckdb
+*.duckdb.wal
+*.parquet
+*.log

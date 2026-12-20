@@ -1,49 +1,82 @@
-
 """
 validation.py
 -------------
-Data quality checks using **Pandera**. We validate the raw CSVs before transforming/loading.
+Data quality checks using **Pandera (Polars)**. We validate the core social-listening
+columns across configured raw CSVs before transforming/loading.
 """
 from __future__ import annotations
+
 from pathlib import Path
-import pandas as pd
-import pandera as pa
-from pandera import Column, Check
+import pandera.polars as pa
+import polars as pl
+from pandera.typing.polars import Series
+
 from .config import settings
+from .watermark import is_unchanged, load_watermarks
 
-class SuppliersSchema(pa.DataFrameModel):
-    supplier_id: Column[int] = Column(int, Check.ge(1))
-    supplier_name: Column[str] = Column(str, Check.str_length(3, 100))
-    onboarded_date: Column[str] = Column(str)  # parse later
+REQUIRED_COLUMNS = [
+    "date",
+    "tweet_id",
+    "author_id",
+    "username",
+    "tweet_text",
+    "likes_count",
+    "retweet_count",
+    "reply_count",
+    "quote_count",
+    "views_count",
+    "followers_count",
+    "verified",
+    "tweet_type",
+]
 
-class TrustsSchema(pa.DataFrameModel):
-    trust_id: Column[int] = Column(int, Check.ge(1))
-    trust_name: Column[str] = Column(str, Check.str_length(3, 100))
-    region: Column[str] = Column(str, Check.isin(["Wales", "England", "Scotland"]))
 
-class SubmissionsSchema(pa.DataFrameModel):
-    submission_id: Column[str] = Column(str)
-    supplier_id: Column[int] = Column(int, Check.ge(1))
-    trust_id: Column[int] = Column(int, Check.ge(1))
-    period: Column[str] = Column(str, Check.str_matches(r"^\d{6}$"))
-    deadline: Column[str] = Column(str)  # ISO-like
-    submitted_at: Column[str] = Column(str)
-    status: Column[str] = Column(str, Check.isin(["on_time", "late"]))
-    metric_value: Column[float] = Column(float, Check.ge(0))
+class TweetsCoreSchema(pa.DataFrameModel):
+    date: Series[str] = pa.Field(str_length={"min_value": 10})
+    tweet_id: Series[str] = pa.Field(coerce=True)
+    author_id: Series[str] = pa.Field(coerce=True)
+    username: Series[str] = pa.Field(nullable=True, coerce=True)
+    tweet_text: Series[str] = pa.Field(coerce=True)
+    likes_count: Series[float] = pa.Field(ge=0, nullable=True, coerce=True)
+    retweet_count: Series[float] = pa.Field(ge=0, nullable=True, coerce=True)
+    reply_count: Series[float] = pa.Field(ge=0, nullable=True, coerce=True)
+    quote_count: Series[float] = pa.Field(ge=0, nullable=True, coerce=True)
+    views_count: Series[float] = pa.Field(ge=0, nullable=True, coerce=True)
+    followers_count: Series[float] = pa.Field(ge=0, nullable=True, coerce=True)
+    verified: Series[str] = pa.Field(nullable=True, coerce=True)
+    tweet_type: Series[str] = pa.Field(nullable=True, coerce=True)
 
-RAW = settings.data_raw
+    class Config:
+        coerce = True
 
-def validate_raw() -> None:
-    """Validate suppliers, trusts, and all submissions CSVs under data/raw."""
-    # suppliers
-    s = pd.read_csv(RAW / "suppliers.csv")
-    SuppliersSchema.validate(s, lazy=True)
 
-    # trusts
-    t = pd.read_csv(RAW / "trusts.csv")
-    TrustsSchema.validate(t, lazy=True)
+RAW: Path = settings.data_raw
 
-    # submissions*
-    for p in RAW.glob("submissions_*.csv"):
-        df = pd.read_csv(p)
-        SubmissionsSchema.validate(df, lazy=True)
+
+def validate_raw(
+    tables: list[str] | None = None,
+    raw_dir: Path | None = None,
+    duckdb_path: Path | None = None,
+    full_refresh: bool = False,
+) -> None:
+    """Validate core schema across configured CSVs, skipping unchanged files unless full_refresh=True."""
+    src_dir = raw_dir or RAW
+    target_tables = tables if tables is not None else settings.pharma_tables
+    watermarks = {} if full_refresh else load_watermarks(src_dir, target_tables, duckdb_path)
+
+    for name in target_tables:
+        path = src_dir / name
+        if not path.exists():
+            raise FileNotFoundError(f"Missing raw CSV: {path}")
+
+        if not full_refresh and is_unchanged(path, watermarks.get(path.stem)):
+            print(f"[SKIP validate] {name} (unchanged)")
+            continue
+
+        lf = pl.scan_csv(
+            path,
+            infer_schema_length=1000,
+            ignore_errors=True,
+            try_parse_dates=False,
+        ).select(REQUIRED_COLUMNS)
+        TweetsCoreSchema.validate(lf, lazy=True)
