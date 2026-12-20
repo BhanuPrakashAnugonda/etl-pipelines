@@ -4,6 +4,7 @@ cli.py
 Tiny CLI so a reviewer can run individual steps or the full flow.
 """
 from __future__ import annotations
+
 import argparse
 
 
@@ -58,9 +59,9 @@ def main():
         print("Done.")
     elif args.cmd == "run":
         from .audit import new_run_id
-        from .validation import validate_raw
-        from .transform import run_transform
         from .load import load_to_duckdb
+        from .transform import run_transform
+        from .validation import validate_raw
 
         run_id = new_run_id()
         print(f"Validate → Transform → Load (run_id={run_id})…")

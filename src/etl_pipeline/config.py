@@ -6,8 +6,11 @@ Centralised configuration using **Pydantic**. This keeps paths and switches in o
 avoids hard-coded strings scattered through the codebase.
 """
 from __future__ import annotations
-from pydantic import BaseModel, Field
+
 from pathlib import Path
+
+from pydantic import BaseModel, Field
+
 
 class Settings(BaseModel):
     project_root: Path = Field(default_factory=lambda: Path(__file__).resolve().parents[2])

@@ -7,6 +7,7 @@ columns across configured raw CSVs before transforming/loading.
 from __future__ import annotations
 
 from pathlib import Path
+
 import pandera.polars as pa
 import polars as pl
 from pandera.typing.polars import Series

@@ -5,11 +5,11 @@ Structured JSON logging and DuckDB run-audit / lineage tracking (`etl_run_audit`
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
 import json
 import logging
-from pathlib import Path
 import uuid
+from datetime import datetime, timezone
+from pathlib import Path
 
 from .config import settings
 

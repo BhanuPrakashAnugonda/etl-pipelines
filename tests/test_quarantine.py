@@ -1,4 +1,5 @@
 from pathlib import Path
+
 import polars as pl
 
 from etl_pipeline.load import load_to_duckdb

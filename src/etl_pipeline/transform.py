@@ -6,10 +6,11 @@ partitioned Parquet tables with incremental watermarking and DLQ/quarantine.
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
-from pathlib import Path
 import shutil
 import time
+from datetime import datetime, timezone
+from pathlib import Path
+
 import polars as pl
 
 from .audit import get_logger, log_event, new_run_id
@@ -42,6 +43,7 @@ METRIC_COLS = [
 FACT_COLS = [
     "tweet_id",
     "author_id",
+    "author_key",
     "created_at",
     "tweet_date",
     "year",
@@ -62,7 +64,9 @@ FACT_COLS = [
 ]
 
 AUTHOR_COLS = [
+    "author_key",
     "author_id",
+    "canonical_username",
     "username",
     "name",
     "bio",
@@ -185,6 +189,13 @@ def _split_valid_and_quarantine(
         .with_columns(metric_exprs)
         .with_columns(
             [
+                pl.when(
+                    pl.col("username").is_not_null()
+                    & (pl.col("username").str.strip_chars() != "")
+                )
+                .then(pl.col("username").str.strip_chars().str.to_lowercase())
+                .otherwise(pl.col("author_id").str.strip_chars())
+                .alias("canonical_username"),
                 pl.col("created_at").dt.date().alias("tweet_date"),
                 pl.col("created_at").dt.year().alias("year"),
                 pl.col("created_at").dt.month().alias("month"),
@@ -196,11 +207,106 @@ def _split_valid_and_quarantine(
                 ).alias("total_engagement"),
             ]
         )
+        .with_columns(
+            pl.col("canonical_username").hash(seed=42).cast(pl.Utf8).alias("author_key")
+        )
         .unique(subset=["dataset", "tweet_id"], keep="first")
-        .select(["dataset", *FACT_COLS, *[c for c in AUTHOR_COLS if c != "author_id"]])
+        .select(["dataset", *FACT_COLS, *[c for c in AUTHOR_COLS if c not in ("author_id", "author_key")]])
     )
 
     return valid_df, quarantine_df
+
+
+def _write_quarantine_batch(
+    q_df: pl.DataFrame,
+    dataset: str,
+    staging_dir: Path,
+    quarantine_dir: Path,
+    full_refresh: bool,
+) -> None:
+    """Persist quarantined rows to staging and dataset-level DLQ Parquet."""
+    q_df.write_parquet(staging_dir / f"{dataset}_quarantine.parquet")
+    q_out = quarantine_dir / f"{dataset}_quarantine.parquet"
+    if not full_refresh and q_out.exists():
+        existing_q = pl.read_parquet(q_out)
+        pl.concat([existing_q, q_df], how="vertical_relaxed").write_parquet(q_out)
+    else:
+        q_df.write_parquet(q_out)
+
+
+def _collect_full_refresh_rollups(
+    dataset: str,
+    fact_df: pl.DataFrame,
+    df: pl.DataFrame,
+    dataset_rows: list[dict[str, object]],
+    author_frames: list[pl.DataFrame],
+    agg_frames: list[pl.DataFrame],
+) -> None:
+    summary = fact_df.select(
+        pl.len().alias("row_count"),
+        pl.col("author_key").n_unique().alias("unique_authors"),
+        pl.col("tweet_date").min().alias("min_date"),
+        pl.col("tweet_date").max().alias("max_date"),
+    ).to_dicts()[0]
+    dataset_rows.append({"dataset": dataset, **summary})
+    author_frames.append(df.select(AUTHOR_COLS).unique(subset=["author_key"], keep="last"))
+    agg_frames.append(
+        fact_df.with_columns(pl.lit(dataset).alias("dataset"))
+        .group_by(["dataset", "tweet_date"])
+        .agg(
+            [
+                pl.len().alias("tweet_count"),
+                pl.col("author_key").n_unique().alias("unique_authors"),
+                pl.col("likes_count").sum().alias("total_likes"),
+                pl.col("retweet_count").sum().alias("total_retweets"),
+                pl.col("reply_count").sum().alias("total_replies"),
+                pl.col("quote_count").sum().alias("total_quotes"),
+                pl.col("views_count").sum().alias("total_views"),
+                pl.col("total_engagement").mean().round(2).alias("avg_engagement"),
+            ]
+        )
+    )
+
+
+def _write_fact_partition(
+    df: pl.DataFrame, dataset: str, out_root: Path, full_refresh: bool
+) -> pl.DataFrame:
+    """Write or merge dataset partition under `fact_tweets/dataset=<name>/part.parquet`."""
+    part_dir = out_root / f"fact_tweets/dataset={dataset}"
+    part_dir.mkdir(parents=True, exist_ok=True)
+    part_file = part_dir / "part.parquet"
+    fact_df = df.select(FACT_COLS)
+    if not full_refresh and part_file.exists():
+        existing = pl.read_parquet(part_file)
+        fact_df = pl.concat([existing, fact_df], how="vertical_relaxed").unique(
+            subset=["tweet_id"], keep="last"
+        )
+    fact_df.write_parquet(part_file)
+    return fact_df
+
+
+def _finalize_outputs(
+    staging_dir: Path,
+    out_root: Path,
+    manifest_rows: list[dict[str, object]],
+    audit_rows: list[dict[str, object]],
+    dataset_rows: list[dict[str, object]],
+    author_frames: list[pl.DataFrame],
+    agg_frames: list[pl.DataFrame],
+    full_refresh: bool,
+) -> None:
+    if manifest_rows:
+        pl.DataFrame(manifest_rows).write_parquet(staging_dir / "manifest.parquet")
+    if audit_rows:
+        pl.DataFrame(audit_rows).write_parquet(staging_dir / "audit.parquet")
+    if full_refresh and dataset_rows:
+        pl.DataFrame(dataset_rows).write_parquet(out_root / "dim_dataset.parquet")
+        pl.concat(author_frames, how="vertical_relaxed").unique(
+            subset=["author_key"], keep="last"
+        ).write_parquet(out_root / "dim_author.parquet")
+        pl.concat(agg_frames, how="vertical_relaxed").sort(
+            ["dataset", "tweet_date"]
+        ).write_parquet(out_root / "agg_daily_kpis.parquet")
 
 
 def run_transform(
@@ -287,13 +393,7 @@ def run_transform(
                 dataset=dataset,
                 quarantined=q_df.height,
             )
-            q_df.write_parquet(staging_dir / f"{dataset}_quarantine.parquet")
-            q_out = quarantine_dir / f"{dataset}_quarantine.parquet"
-            if not full_refresh and q_out.exists():
-                existing_q = pl.read_parquet(q_out)
-                pl.concat([existing_q, q_df], how="vertical_relaxed").write_parquet(q_out)
-            else:
-                q_df.write_parquet(q_out)
+            _write_quarantine_batch(q_df, dataset, staging_dir, quarantine_dir, full_refresh)
 
         manifest_rows.append(
             {
@@ -345,55 +445,22 @@ def run_transform(
 
         df.write_parquet(staging_dir / f"{dataset}_delta.parquet")
 
-        part_dir = out_root / f"fact_tweets/dataset={dataset}"
-        part_dir.mkdir(parents=True, exist_ok=True)
-        part_file = part_dir / "part.parquet"
-        fact_df = df.select(FACT_COLS)
-        if not full_refresh and part_file.exists():
-            existing = pl.read_parquet(part_file)
-            fact_df = pl.concat([existing, fact_df], how="vertical_relaxed").unique(
-                subset=["tweet_id"], keep="last"
-            )
-        fact_df.write_parquet(part_file)
+        fact_df = _write_fact_partition(df, dataset, out_root, full_refresh)
 
         if full_refresh:
-            summary = fact_df.select(
-                pl.len().alias("row_count"),
-                pl.col("author_id").n_unique().alias("unique_authors"),
-                pl.col("tweet_date").min().alias("min_date"),
-                pl.col("tweet_date").max().alias("max_date"),
-            ).to_dicts()[0]
-            dataset_rows.append({"dataset": dataset, **summary})
-            author_frames.append(df.select(AUTHOR_COLS).unique(subset=["author_id"], keep="last"))
-            agg_frames.append(
-                fact_df.with_columns(pl.lit(dataset).alias("dataset"))
-                .group_by(["dataset", "tweet_date"])
-                .agg(
-                    [
-                        pl.len().alias("tweet_count"),
-                        pl.col("author_id").n_unique().alias("unique_authors"),
-                        pl.col("likes_count").sum().alias("total_likes"),
-                        pl.col("retweet_count").sum().alias("total_retweets"),
-                        pl.col("reply_count").sum().alias("total_replies"),
-                        pl.col("quote_count").sum().alias("total_quotes"),
-                        pl.col("views_count").sum().alias("total_views"),
-                        pl.col("total_engagement").mean().round(2).alias("avg_engagement"),
-                    ]
-                )
+            _collect_full_refresh_rollups(
+                dataset, fact_df, df, dataset_rows, author_frames, agg_frames
             )
 
-    if manifest_rows:
-        pl.DataFrame(manifest_rows).write_parquet(staging_dir / "manifest.parquet")
-    if audit_rows:
-        pl.DataFrame(audit_rows).write_parquet(staging_dir / "audit.parquet")
-
-    if full_refresh and dataset_rows:
-        pl.DataFrame(dataset_rows).write_parquet(out_root / "dim_dataset.parquet")
-        pl.concat(author_frames, how="vertical_relaxed").unique(
-            subset=["author_id"], keep="last"
-        ).write_parquet(out_root / "dim_author.parquet")
-        pl.concat(agg_frames, how="vertical_relaxed").sort(
-            ["dataset", "tweet_date"]
-        ).write_parquet(out_root / "agg_daily_kpis.parquet")
+    _finalize_outputs(
+        staging_dir,
+        out_root,
+        manifest_rows,
+        audit_rows,
+        dataset_rows,
+        author_frames,
+        agg_frames,
+        full_refresh,
+    )
 
     return updated_datasets

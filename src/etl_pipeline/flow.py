@@ -6,11 +6,13 @@ Orchestration with **Prefect**. This is optional but demonstrates how you'd run 
 pipeline with retries, logging, and step boundaries.
 """
 from __future__ import annotations
+
 from prefect import flow, task
 
-from .validation import validate_raw
-from .transform import run_transform
 from .load import load_to_duckdb
+from .transform import run_transform
+from .validation import validate_raw
+
 
 @task(retries=1, retry_delay_seconds=5)
 def t_validate():

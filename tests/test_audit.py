@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+
 import polars as pl
 
 from etl_pipeline.audit import new_run_id

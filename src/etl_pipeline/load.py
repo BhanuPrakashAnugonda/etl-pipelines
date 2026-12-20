@@ -6,9 +6,10 @@ incremental `MERGE` upserts (or `--full-refresh`) and watermark tracking.
 """
 from __future__ import annotations
 
+import time
 from datetime import datetime, timezone
 from pathlib import Path
-import time
+
 import polars as pl
 
 from .audit import get_logger, log_event, new_run_id, record_audit_rows
@@ -60,7 +61,7 @@ def _refresh_dataset_rollups(con, dataset: str) -> None:
         SELECT
             dataset,
             COUNT(*) AS row_count,
-            COUNT(DISTINCT author_id) AS unique_authors,
+            COUNT(DISTINCT author_key) AS unique_authors,
             MIN(tweet_date) AS min_date,
             MAX(tweet_date) AS max_date
         FROM fact_tweets
@@ -78,7 +79,7 @@ def _refresh_dataset_rollups(con, dataset: str) -> None:
             dataset,
             tweet_date,
             COUNT(*) AS tweet_count,
-            COUNT(DISTINCT author_id) AS unique_authors,
+            COUNT(DISTINCT author_key) AS unique_authors,
             SUM(likes_count) AS total_likes,
             SUM(retweet_count) AS total_retweets,
             SUM(reply_count) AS total_replies,
@@ -91,6 +92,92 @@ def _refresh_dataset_rollups(con, dataset: str) -> None:
         ORDER BY tweet_date;
         """,
         [dataset],
+    )
+
+
+def _ensure_author_scd2_table(con) -> None:
+    con.execute(
+        """
+        CREATE TABLE IF NOT EXISTS dim_author_scd2 (
+            author_key VARCHAR,
+            author_id VARCHAR,
+            canonical_username VARCHAR,
+            username VARCHAR,
+            name VARCHAR,
+            bio VARCHAR,
+            verified BOOLEAN,
+            location VARCHAR,
+            followers_count BIGINT,
+            following_count BIGINT,
+            attr_hash VARCHAR,
+            valid_from TIMESTAMP,
+            valid_to TIMESTAMP,
+            is_current BOOLEAN
+        );
+        """
+    )
+
+
+def _apply_author_scd2(con, source_table: str, effective_ts: datetime) -> None:
+    """Resolve canonical authors and maintain SCD Type 2 history + current `dim_author`."""
+    _ensure_author_scd2_table(con)
+    author_cols_sql = ", ".join(AUTHOR_COLS)
+    con.execute("DROP TABLE IF EXISTS _incoming_authors;")
+    con.execute(
+        f"""
+        CREATE TEMP TABLE _incoming_authors AS
+        WITH ranked AS (
+            SELECT DISTINCT ON (author_key)
+                {author_cols_sql}
+            FROM {source_table}
+            ORDER BY author_key, followers_count DESC
+        )
+        SELECT
+            *,
+            md5(concat_ws(
+                '|',
+                coalesce(name, ''),
+                coalesce(bio, ''),
+                coalesce(cast(verified AS VARCHAR), ''),
+                coalesce(location, ''),
+                coalesce(cast(followers_count AS VARCHAR), ''),
+                coalesce(cast(following_count AS VARCHAR), '')
+            )) AS attr_hash
+        FROM ranked;
+        """
+    )
+
+    con.execute(
+        """
+        UPDATE dim_author_scd2 AS t
+        SET valid_to = ?, is_current = FALSE
+        FROM _incoming_authors AS s
+        WHERE t.author_key = s.author_key
+          AND t.is_current = TRUE
+          AND t.attr_hash <> s.attr_hash;
+        """,
+        [effective_ts],
+    )
+
+    con.execute(
+        """
+        INSERT INTO dim_author_scd2
+        SELECT s.*, ?, NULL, TRUE
+        FROM _incoming_authors AS s
+        LEFT JOIN dim_author_scd2 AS t
+          ON s.author_key = t.author_key AND t.is_current = TRUE
+        WHERE t.author_key IS NULL;
+        """,
+        [effective_ts],
+    )
+
+    con.execute(
+        f"""
+        CREATE OR REPLACE TABLE dim_author AS
+        SELECT {author_cols_sql}
+        FROM dim_author_scd2
+        WHERE is_current = TRUE;
+        """
     )
 
 
@@ -162,6 +249,7 @@ def load_to_duckdb(
         if full_refresh or not has_fact:
             con.execute("DROP TABLE IF EXISTS dim_dataset;")
             con.execute("DROP TABLE IF EXISTS dim_author;")
+            con.execute("DROP TABLE IF EXISTS dim_author_scd2;")
             con.execute("DROP TABLE IF EXISTS fact_tweets;")
             con.execute("DROP TABLE IF EXISTS agg_daily_kpis;")
 
@@ -180,7 +268,7 @@ def load_to_duckdb(
                 SELECT
                     dataset,
                     COUNT(*) AS row_count,
-                    COUNT(DISTINCT author_id) AS unique_authors,
+                    COUNT(DISTINCT author_key) AS unique_authors,
                     MIN(tweet_date) AS min_date,
                     MAX(tweet_date) AS max_date
                 FROM fact_tweets
@@ -188,21 +276,20 @@ def load_to_duckdb(
                 """
             )
             if (proc / "dim_author.parquet").exists():
+                con.execute("DROP TABLE IF EXISTS _full_authors;")
                 con.execute(
-                    "CREATE TABLE dim_author AS SELECT * FROM read_parquet(?);",
+                    "CREATE TEMP TABLE _full_authors AS SELECT * FROM read_parquet(?);",
                     [str(proc / "dim_author.parquet")],
                 )
+                _apply_author_scd2(con, "_full_authors", started_at)
             else:
-                author_cols_sql = ", ".join(AUTHOR_COLS)
                 delta_glob = str(staging_dir / "*_delta.parquet")
+                con.execute("DROP TABLE IF EXISTS _full_authors;")
                 con.execute(
-                    f"""
-                    CREATE TABLE dim_author AS
-                    SELECT DISTINCT ON (author_id) {author_cols_sql}
-                    FROM read_parquet(?, union_by_name=true);
-                    """,
+                    "CREATE TEMP TABLE _full_authors AS SELECT * FROM read_parquet(?, union_by_name=true);",
                     [delta_glob],
                 )
+                _apply_author_scd2(con, "_full_authors", started_at)
 
             con.execute(
                 """
@@ -211,7 +298,7 @@ def load_to_duckdb(
                     dataset,
                     tweet_date,
                     COUNT(*) AS tweet_count,
-                    COUNT(DISTINCT author_id) AS unique_authors,
+                    COUNT(DISTINCT author_key) AS unique_authors,
                     SUM(likes_count) AS total_likes,
                     SUM(retweet_count) AS total_retweets,
                     SUM(reply_count) AS total_replies,
@@ -292,12 +379,6 @@ def load_to_duckdb(
         fact_insert_cols = FACT_SELECT
         fact_insert_vals = ", ".join(f"s.{col}" for col in ["dataset", *FACT_COLS])
 
-        author_update_sets = ", ".join(
-            f"{col} = s.{col}" for col in AUTHOR_COLS if col != "author_id"
-        )
-        author_insert_cols = ", ".join(AUTHOR_COLS)
-        author_insert_vals = ", ".join(f"s.{col}" for col in AUTHOR_COLS)
-
         for row in manifest_rows:
             dataset = str(row["dataset"])
             ds_t0 = time.perf_counter()
@@ -320,18 +401,7 @@ def load_to_duckdb(
                     """
                 )
 
-                con.execute(
-                    f"""
-                    MERGE INTO dim_author AS t
-                    USING (
-                        SELECT DISTINCT ON (author_id) {author_insert_cols}
-                        FROM _delta
-                    ) AS s
-                    ON t.author_id = s.author_id
-                    WHEN MATCHED THEN UPDATE SET {author_update_sets}
-                    WHEN NOT MATCHED THEN INSERT ({author_insert_cols}) VALUES ({author_insert_vals});
-                    """
-                )
+                _apply_author_scd2(con, "_delta", ds_started)
 
                 _refresh_dataset_rollups(con, dataset)
                 print(f"[MERGED] {dataset}: {row['delta_rows']:,} rows")
