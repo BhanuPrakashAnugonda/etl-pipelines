@@ -16,16 +16,21 @@ This repository implements an end-to-end, incremental ETL and analytics pipeline
 ## Repo layout
 ```text
 src/etl_pipeline/
-  config.py         # Pydantic settings (paths, pharma_tables, duckdb_path)
-  profile.py        # Polars lazy profiler -> data/processed/profile_report.csv
-  validation.py     # Pandera (Polars) schema checks
-  watermark.py      # DuckDB etl_watermarks state & unchanged-file detection
-  audit.py          # Structured JSON logging + DuckDB etl_run_audit lineage
-  transform.py      # Polars transforms, DLQ quarantine split -> Parquet + staging deltas
-  load.py           # DuckDB incremental MERGE / full-refresh loader
-  analytics.py      # Pharma KPI & KOL CSV report generator
-  flow.py           # Optional Prefect flow with retries & logging
-  cli.py            # CLI (python -m etl_pipeline.cli --help)
+  config.py               # Pydantic settings (paths, pharma_tables, duckdb_path)
+  cli.py                  # CLI (python -m etl_pipeline.cli --help)
+  types/
+    columns.py            # Col(StrEnum) column contract
+  pipeline/
+    profile.py            # Polars lazy profiler -> data/processed/profile_report.csv
+    validation.py         # Pandera (Polars) schema checks
+    transform.py          # Polars transforms, DLQ quarantine split -> Parquet + staging deltas
+    load.py               # DuckDB incremental MERGE / full-refresh + SCD2 loader
+  ops/
+    watermark.py          # DuckDB etl_watermarks state & unchanged-file detection
+    audit.py              # Structured JSON logging + DuckDB etl_run_audit lineage
+    flow.py               # Optional Prefect flow with retries & logging
+  analytics/
+    reports.py            # Pharma KPI & KOL CSV report generator
 
 notebooks/
   pharma_insights.ipynb  # Interactive DuckDB + Polars explorer

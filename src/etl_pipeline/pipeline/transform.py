@@ -13,78 +13,110 @@ from pathlib import Path
 
 import polars as pl
 
-from .audit import get_logger, log_event, new_run_id
-from .config import settings
-from .watermark import is_unchanged, load_watermarks
+from ..config import settings
+from ..ops.audit import get_logger, log_event, new_run_id
+from ..ops.watermark import is_unchanged, load_watermarks
+from ..types import Col, Table
 
 OPTIONAL_STR_COLS = [
-    "name",
-    "username",
-    "bio",
-    "location",
-    "hashtag",
-    "mentions",
-    "clean_tweet",
-    "image_text",
-    "tweet_type",
-    "tweet_pull_query_keyword",
+    Col.NAME,
+    Col.USERNAME,
+    Col.BIO,
+    Col.LOCATION,
+    Col.HASHTAG,
+    Col.MENTIONS,
+    Col.CLEAN_TWEET,
+    Col.IMAGE_TEXT,
+    Col.TWEET_TYPE,
+    Col.TWEET_PULL_QUERY_KEYWORD,
 ]
 
 METRIC_COLS = [
-    "likes_count",
-    "retweet_count",
-    "reply_count",
-    "quote_count",
-    "views_count",
-    "followers_count",
-    "following_count",
+    Col.LIKES_COUNT,
+    Col.RETWEET_COUNT,
+    Col.REPLY_COUNT,
+    Col.QUOTE_COUNT,
+    Col.VIEWS_COUNT,
+    Col.FOLLOWERS_COUNT,
+    Col.FOLLOWING_COUNT,
 ]
 
 FACT_COLS = [
-    "tweet_id",
-    "author_id",
-    "author_key",
-    "created_at",
-    "tweet_date",
-    "year",
-    "month",
-    "tweet_type",
-    "tweet_pull_query_keyword",
-    "tweet_text",
-    "clean_tweet",
-    "hashtag",
-    "mentions",
-    "image_text",
-    "likes_count",
-    "retweet_count",
-    "reply_count",
-    "quote_count",
-    "views_count",
-    "total_engagement",
+    Col.TWEET_ID,
+    Col.AUTHOR_ID,
+    Col.AUTHOR_KEY,
+    Col.CREATED_AT,
+    Col.TWEET_DATE,
+    Col.YEAR,
+    Col.MONTH,
+    Col.TWEET_TYPE,
+    Col.TWEET_PULL_QUERY_KEYWORD,
+    Col.TWEET_TEXT,
+    Col.CLEAN_TWEET,
+    Col.HASHTAG,
+    Col.MENTIONS,
+    Col.IMAGE_TEXT,
+    Col.LIKES_COUNT,
+    Col.RETWEET_COUNT,
+    Col.REPLY_COUNT,
+    Col.QUOTE_COUNT,
+    Col.VIEWS_COUNT,
+    Col.TOTAL_ENGAGEMENT,
 ]
 
 AUTHOR_COLS = [
-    "author_key",
-    "author_id",
-    "canonical_username",
-    "username",
-    "name",
-    "bio",
-    "verified",
-    "location",
-    "followers_count",
-    "following_count",
+    Col.AUTHOR_KEY,
+    Col.AUTHOR_ID,
+    Col.CANONICAL_USERNAME,
+    Col.USERNAME,
+    Col.NAME,
+    Col.BIO,
+    Col.VERIFIED,
+    Col.LOCATION,
+    Col.FOLLOWERS_COUNT,
+    Col.FOLLOWING_COUNT,
 ]
 
 QUARANTINE_COLS = [
-    "dataset",
-    "tweet_id",
-    "author_id",
-    "raw_date",
-    "tweet_text",
-    "quarantine_reason",
-    "quarantined_at",
+    Col.DATASET,
+    Col.TWEET_ID,
+    Col.AUTHOR_ID,
+    Col.RAW_DATE,
+    Col.TWEET_TEXT,
+    Col.QUARANTINE_REASON,
+    Col.QUARANTINED_AT,
 ]
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _build_audit_row(
+    run_id: str,
+    dataset: str,
+    source_file: Path,
+    status: str,
+    rows_valid: int,
+    rows_quarantined: int,
+    started_at: datetime,
+    finished_at: datetime,
+    duration_ms: int,
+) -> dict[str, object]:
+    return {
+        "run_id": run_id,
+        "stage": "transform",
+        "dataset": dataset,
+        "source_file": str(source_file),
+        "status": status,
+        "rows_read": rows_valid + rows_quarantined,
+        "rows_valid": rows_valid,
+        "rows_quarantined": rows_quarantined,
+        "started_at": started_at,
+        "finished_at": finished_at,
+        "duration_ms": duration_ms,
+        "error_message": None,
+    }
 
 
 def _split_valid_and_quarantine(
@@ -123,27 +155,27 @@ def _split_valid_and_quarantine(
     ]
 
     verified_expr = (
-        pl.col("verified")
+        pl.col(Col.VERIFIED)
         .cast(pl.Utf8)
         .str.to_lowercase()
         .is_in(["true", "1", "yes"])
         .fill_null(False)
-        .alias("verified")
-        if "verified" in schema
-        else pl.lit(False).alias("verified")
+        .alias(Col.VERIFIED)
+        if Col.VERIFIED in schema
+        else pl.lit(False).alias(Col.VERIFIED)
     )
 
     staged = lf.with_columns(
         [
-            pl.lit(dataset).alias("dataset"),
-            pl.col("tweet_id").cast(pl.Utf8),
-            pl.col("author_id").cast(pl.Utf8),
-            pl.col("date").cast(pl.Utf8).alias("raw_date"),
-            pl.col("date")
+            pl.lit(dataset).alias(Col.DATASET),
+            pl.col(Col.TWEET_ID).cast(pl.Utf8),
+            pl.col(Col.AUTHOR_ID).cast(pl.Utf8),
+            pl.col(Col.DATE).cast(pl.Utf8).alias(Col.RAW_DATE),
+            pl.col(Col.DATE)
             .cast(pl.Utf8)
             .str.slice(0, 19)
             .str.strptime(pl.Datetime, "%Y-%m-%dT%H:%M:%S", strict=False)
-            .alias("created_at"),
+            .alias(Col.CREATED_AT),
             verified_expr,
             *raw_metric_exprs,
         ]
@@ -151,67 +183,76 @@ def _split_valid_and_quarantine(
 
     if min_created_at is not None:
         staged = staged.filter(
-            pl.col("created_at").is_null() | (pl.col("created_at") > pl.lit(min_created_at))
+            pl.col(Col.CREATED_AT).is_null() | (pl.col(Col.CREATED_AT) > pl.lit(min_created_at))
         )
 
     neg_checks = [
         (pl.col(f"_raw_{c}") < 0).fill_null(False)
-        for c in ["likes_count", "retweet_count", "reply_count", "quote_count", "views_count", "followers_count"]
+        for c in [
+            Col.LIKES_COUNT,
+            Col.RETWEET_COUNT,
+            Col.REPLY_COUNT,
+            Col.QUOTE_COUNT,
+            Col.VIEWS_COUNT,
+            Col.FOLLOWERS_COUNT,
+        ]
     ]
     any_negative = neg_checks[0]
     for cond in neg_checks[1:]:
         any_negative = any_negative | cond
 
     staged = staged.with_columns(
-        pl.when(pl.col("tweet_id").is_null() | (pl.col("tweet_id").str.strip_chars() == ""))
+        pl.when(pl.col(Col.TWEET_ID).is_null() | (pl.col(Col.TWEET_ID).str.strip_chars() == ""))
         .then(pl.lit("missing_tweet_id"))
-        .when(pl.col("author_id").is_null() | (pl.col("author_id").str.strip_chars() == ""))
+        .when(pl.col(Col.AUTHOR_ID).is_null() | (pl.col(Col.AUTHOR_ID).str.strip_chars() == ""))
         .then(pl.lit("missing_author_id"))
-        .when(pl.col("tweet_text").is_null() | (pl.col("tweet_text").str.strip_chars() == ""))
+        .when(pl.col(Col.TWEET_TEXT).is_null() | (pl.col(Col.TWEET_TEXT).str.strip_chars() == ""))
         .then(pl.lit("missing_tweet_text"))
-        .when(pl.col("created_at").is_null())
+        .when(pl.col(Col.CREATED_AT).is_null())
         .then(pl.lit("invalid_date"))
         .when(any_negative)
         .then(pl.lit("negative_metric"))
         .otherwise(pl.lit(None).cast(pl.Utf8))
-        .alias("quarantine_reason")
+        .alias(Col.QUARANTINE_REASON)
     ).collect()
 
     now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
     quarantine_df = (
-        staged.filter(pl.col("quarantine_reason").is_not_null())
-        .with_columns(pl.lit(now_utc).alias("quarantined_at"))
+        staged.filter(pl.col(Col.QUARANTINE_REASON).is_not_null())
+        .with_columns(pl.lit(now_utc).alias(Col.QUARANTINED_AT))
         .select(QUARANTINE_COLS)
     )
 
     valid_df = (
-        staged.filter(pl.col("quarantine_reason").is_null())
+        staged.filter(pl.col(Col.QUARANTINE_REASON).is_null())
         .with_columns(metric_exprs)
         .with_columns(
             [
                 pl.when(
-                    pl.col("username").is_not_null()
-                    & (pl.col("username").str.strip_chars() != "")
+                    pl.col(Col.USERNAME).is_not_null()
+                    & (pl.col(Col.USERNAME).str.strip_chars() != "")
                 )
-                .then(pl.col("username").str.strip_chars().str.to_lowercase())
-                .otherwise(pl.col("author_id").str.strip_chars())
-                .alias("canonical_username"),
-                pl.col("created_at").dt.date().alias("tweet_date"),
-                pl.col("created_at").dt.year().alias("year"),
-                pl.col("created_at").dt.month().alias("month"),
+                .then(pl.col(Col.USERNAME).str.strip_chars().str.to_lowercase())
+                .otherwise(pl.col(Col.AUTHOR_ID).str.strip_chars())
+                .alias(Col.CANONICAL_USERNAME),
+                pl.col(Col.CREATED_AT).dt.date().alias(Col.TWEET_DATE),
+                pl.col(Col.CREATED_AT).dt.year().alias(Col.YEAR),
+                pl.col(Col.CREATED_AT).dt.month().alias(Col.MONTH),
                 (
-                    pl.col("likes_count")
-                    + pl.col("retweet_count")
-                    + pl.col("reply_count")
-                    + pl.col("quote_count")
-                ).alias("total_engagement"),
+                    pl.col(Col.LIKES_COUNT)
+                    + pl.col(Col.RETWEET_COUNT)
+                    + pl.col(Col.REPLY_COUNT)
+                    + pl.col(Col.QUOTE_COUNT)
+                ).alias(Col.TOTAL_ENGAGEMENT),
             ]
         )
         .with_columns(
-            pl.col("canonical_username").hash(seed=42).cast(pl.Utf8).alias("author_key")
+            pl.col(Col.CANONICAL_USERNAME).hash(seed=42).cast(pl.Utf8).alias(Col.AUTHOR_KEY)
         )
-        .unique(subset=["dataset", "tweet_id"], keep="first")
-        .select(["dataset", *FACT_COLS, *[c for c in AUTHOR_COLS if c not in ("author_id", "author_key")]])
+        .unique(subset=[Col.DATASET, Col.TWEET_ID], keep="first")
+        .select(
+            [Col.DATASET, *FACT_COLS, *[c for c in AUTHOR_COLS if c not in (Col.AUTHOR_ID, Col.AUTHOR_KEY)]]
+        )
     )
 
     return valid_df, quarantine_df
@@ -272,14 +313,14 @@ def _write_fact_partition(
     df: pl.DataFrame, dataset: str, out_root: Path, full_refresh: bool
 ) -> pl.DataFrame:
     """Write or merge dataset partition under `fact_tweets/dataset=<name>/part.parquet`."""
-    part_dir = out_root / f"fact_tweets/dataset={dataset}"
+    part_dir = out_root / f"{Table.FACT_TWEETS}/{Col.DATASET}={dataset}"
     part_dir.mkdir(parents=True, exist_ok=True)
     part_file = part_dir / "part.parquet"
     fact_df = df.select(FACT_COLS)
     if not full_refresh and part_file.exists():
         existing = pl.read_parquet(part_file)
         fact_df = pl.concat([existing, fact_df], how="vertical_relaxed").unique(
-            subset=["tweet_id"], keep="last"
+            subset=[Col.TWEET_ID], keep="last"
         )
     fact_df.write_parquet(part_file)
     return fact_df
@@ -300,13 +341,13 @@ def _finalize_outputs(
     if audit_rows:
         pl.DataFrame(audit_rows).write_parquet(staging_dir / "audit.parquet")
     if full_refresh and dataset_rows:
-        pl.DataFrame(dataset_rows).write_parquet(out_root / "dim_dataset.parquet")
+        pl.DataFrame(dataset_rows).write_parquet(out_root / f"{Table.DIM_DATASET}.parquet")
         pl.concat(author_frames, how="vertical_relaxed").unique(
-            subset=["author_key"], keep="last"
-        ).write_parquet(out_root / "dim_author.parquet")
+            subset=[Col.AUTHOR_KEY], keep="last"
+        ).write_parquet(out_root / f"{Table.DIM_AUTHOR}.parquet")
         pl.concat(agg_frames, how="vertical_relaxed").sort(
-            ["dataset", "tweet_date"]
-        ).write_parquet(out_root / "agg_daily_kpis.parquet")
+            [Col.DATASET, Col.TWEET_DATE]
+        ).write_parquet(out_root / f"{Table.AGG_DAILY_KPIS}.parquet")
 
 
 def run_transform(
@@ -351,37 +392,26 @@ def run_transform(
         dataset = path.stem
         wm = watermarks.get(dataset)
         t0 = time.perf_counter()
-        started_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        started_at = _utc_now()
 
         if not full_refresh and is_unchanged(path, wm):
-            finished_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            finished_at = _utc_now()
             duration_ms = int((time.perf_counter() - t0) * 1000)
             print(f"[SKIP transform] {name} (unchanged)")
             log_event(logger, active_run_id, "transform", "skipped_unchanged", dataset=dataset, source_file=str(path))
             audit_rows.append(
-                {
-                    "run_id": active_run_id,
-                    "stage": "transform",
-                    "dataset": dataset,
-                    "source_file": str(path),
-                    "status": "SKIPPED",
-                    "rows_read": 0,
-                    "rows_valid": 0,
-                    "rows_quarantined": 0,
-                    "started_at": started_at,
-                    "finished_at": finished_at,
-                    "duration_ms": duration_ms,
-                    "error_message": None,
-                }
+                _build_audit_row(
+                    active_run_id, dataset, path, "SKIPPED", 0, 0, started_at, finished_at, duration_ms
+                )
             )
             continue
 
         min_ts = None if (full_refresh or wm is None) else wm.last_created_at
         df, q_df = _split_valid_and_quarantine(path, min_created_at=min_ts)
-        finished_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        finished_at = _utc_now()
         duration_ms = int((time.perf_counter() - t0) * 1000)
         st = path.stat()
-        max_ts = df["created_at"].max() if df.height > 0 else (wm.last_created_at if wm else None)
+        max_ts = df[Col.CREATED_AT].max() if df.height > 0 else (wm.last_created_at if wm else None)
 
         if q_df.height > 0:
             print(f"[QUARANTINE] {name}: {q_df.height:,} bad rows routed to DLQ")
@@ -409,20 +439,9 @@ def run_transform(
             }
         )
         audit_rows.append(
-            {
-                "run_id": active_run_id,
-                "stage": "transform",
-                "dataset": dataset,
-                "source_file": str(path),
-                "status": "SUCCESS",
-                "rows_read": df.height + q_df.height,
-                "rows_valid": df.height,
-                "rows_quarantined": q_df.height,
-                "started_at": started_at,
-                "finished_at": finished_at,
-                "duration_ms": duration_ms,
-                "error_message": None,
-            }
+            _build_audit_row(
+                active_run_id, dataset, path, "SUCCESS", df.height, q_df.height, started_at, finished_at, duration_ms
+            )
         )
         log_event(
             logger,

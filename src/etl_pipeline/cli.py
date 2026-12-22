@@ -34,34 +34,34 @@ def main():
     full_refresh = getattr(args, "full_refresh", False)
 
     if args.cmd == "profile":
-        from .profile import profile_tables
+        from .pipeline.profile import profile_tables
 
         print("Profiling raw tables…")
         profile_tables()
         print("Done.")
     elif args.cmd == "validate":
-        from .validation import validate_raw
+        from .pipeline.validation import validate_raw
 
         print("Validating raw data…")
         validate_raw(full_refresh=full_refresh)
         print("Done.")
     elif args.cmd == "transform":
-        from .transform import run_transform
+        from .pipeline.transform import run_transform
 
         print("Transforming to curated Parquet…")
         run_transform(full_refresh=full_refresh)
         print("Done.")
     elif args.cmd == "load":
-        from .load import load_to_duckdb
+        from .pipeline.load import load_to_duckdb
 
         print("Loading into DuckDB…")
         load_to_duckdb(full_refresh=full_refresh)
         print("Done.")
     elif args.cmd == "run":
-        from .audit import new_run_id
-        from .load import load_to_duckdb
-        from .transform import run_transform
-        from .validation import validate_raw
+        from .ops.audit import new_run_id
+        from .pipeline.load import load_to_duckdb
+        from .pipeline.transform import run_transform
+        from .pipeline.validation import validate_raw
 
         run_id = new_run_id()
         print(f"Validate → Transform → Load (run_id={run_id})…")
@@ -70,13 +70,13 @@ def main():
         load_to_duckdb(full_refresh=full_refresh, run_id=run_id)
         print("Done.")
     elif args.cmd == "report":
-        from .analytics import generate_reports
+        from .analytics.reports import generate_reports
 
         print("Generating Pharma analytics reports…")
         generate_reports()
         print("Done.")
     elif args.cmd == "flow":
-        from .flow import etl_flow
+        from .ops.flow import etl_flow
 
         print("Running Prefect flow…")
         etl_flow()

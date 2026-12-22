@@ -2,7 +2,7 @@ import pandera.errors
 import polars as pl
 import pytest
 
-from etl_pipeline.validation import TweetsCoreSchema
+from etl_pipeline.pipeline.validation import TweetsCoreSchema
 
 
 def _sample_df() -> pl.DataFrame:

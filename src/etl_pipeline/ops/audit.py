@@ -11,7 +11,8 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .config import settings
+from ..config import settings
+from ..sql import load_sql
 
 
 def new_run_id() -> str:
@@ -56,38 +57,15 @@ def log_event(
 
 
 def ensure_audit_table(con) -> None:
-    con.execute(
-        """
-        CREATE TABLE IF NOT EXISTS etl_run_audit (
-            run_id VARCHAR,
-            stage VARCHAR,
-            dataset VARCHAR,
-            source_file VARCHAR,
-            status VARCHAR,
-            rows_read BIGINT,
-            rows_valid BIGINT,
-            rows_quarantined BIGINT,
-            started_at TIMESTAMP,
-            finished_at TIMESTAMP,
-            duration_ms BIGINT,
-            error_message VARCHAR
-        );
-        """
-    )
+    con.execute(load_sql("ddl/etl_run_audit.sql"))
 
 
 def record_audit_rows(con, rows: list[dict[str, object]]) -> None:
     ensure_audit_table(con)
+    insert_sql = load_sql("ops/insert_audit_row.sql")
     for row in rows:
         con.execute(
-            """
-            INSERT INTO etl_run_audit (
-                run_id, stage, dataset, source_file, status,
-                rows_read, rows_valid, rows_quarantined,
-                started_at, finished_at, duration_ms, error_message
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-            """,
+            insert_sql,
             [
                 row["run_id"],
                 row["stage"],

@@ -3,11 +3,11 @@ from pathlib import Path
 
 import polars as pl
 
-from etl_pipeline.analytics import generate_reports
-from etl_pipeline.audit import new_run_id
-from etl_pipeline.load import load_to_duckdb
-from etl_pipeline.transform import run_transform
-from etl_pipeline.validation import validate_raw
+from etl_pipeline.analytics.reports import generate_reports
+from etl_pipeline.ops.audit import new_run_id
+from etl_pipeline.pipeline.load import load_to_duckdb
+from etl_pipeline.pipeline.transform import run_transform
+from etl_pipeline.pipeline.validation import validate_raw
 
 
 def test_end_to_end_pipeline_and_reports(tmp_path: Path) -> None:

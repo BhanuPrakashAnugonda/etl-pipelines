@@ -9,9 +9,9 @@ from __future__ import annotations
 
 from prefect import flow, task
 
-from .load import load_to_duckdb
-from .transform import run_transform
-from .validation import validate_raw
+from ..pipeline.load import load_to_duckdb
+from ..pipeline.transform import run_transform
+from ..pipeline.validation import validate_raw
 
 
 @task(retries=1, retry_delay_seconds=5)

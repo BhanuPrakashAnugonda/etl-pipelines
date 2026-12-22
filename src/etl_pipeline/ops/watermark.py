@@ -12,7 +12,9 @@ from pathlib import Path
 
 import duckdb
 
-from .config import settings
+from ..config import settings
+from ..sql import load_sql
+from ..types import Table
 
 
 @dataclass
@@ -37,19 +39,7 @@ def connect_duckdb(duckdb_path: Path | None = None, read_only: bool = False) -> 
 
 
 def ensure_watermark_table(con: duckdb.DuckDBPyConnection) -> None:
-    con.execute(
-        """
-        CREATE TABLE IF NOT EXISTS etl_watermarks (
-            dataset VARCHAR PRIMARY KEY,
-            file_name VARCHAR,
-            file_size_bytes BIGINT,
-            file_mtime_ns BIGINT,
-            last_created_at TIMESTAMP,
-            rows_processed BIGINT,
-            updated_at TIMESTAMP
-        );
-        """
-    )
+    con.execute(load_sql("ddl/etl_watermarks.sql"))
 
 
 def bootstrap_watermarks_if_needed(
@@ -59,21 +49,22 @@ def bootstrap_watermarks_if_needed(
 ) -> None:
     """Seed `etl_watermarks` from existing `fact_tweets` if upgrading an existing DB."""
     ensure_watermark_table(con)
-    wm_count = con.execute("SELECT COUNT(*) FROM etl_watermarks").fetchone()[0]
+    wm_count = con.execute(
+        load_sql("ops/count_table_rows.sql", table_name=Table.ETL_WATERMARKS)
+    ).fetchone()[0]
     if wm_count > 0:
         return
 
-    has_fact = con.execute(
-        "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = 'fact_tweets'"
-    ).fetchone()[0]
+    has_fact = (
+        con.execute(load_sql("ops/table_exists.sql"), [Table.FACT_TWEETS]).fetchone()[0] > 0
+    )
     if not has_fact:
         return
 
-    stats = con.execute(
-        "SELECT dataset, MAX(created_at), COUNT(*) FROM fact_tweets GROUP BY dataset"
-    ).fetchall()
+    stats = con.execute(load_sql("ops/bootstrap_fact_stats.sql")).fetchall()
     by_dataset = {row[0]: (row[1], row[2]) for row in stats}
 
+    bootstrap_sql = load_sql("ops/insert_watermark_bootstrap.sql")
     for name in tables:
         path = raw_dir / name
         dataset = path.stem
@@ -82,11 +73,7 @@ def bootstrap_watermarks_if_needed(
         st = path.stat()
         max_ts, row_cnt = by_dataset[dataset]
         con.execute(
-            """
-            INSERT INTO etl_watermarks
-            VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-            ON CONFLICT (dataset) DO NOTHING;
-            """,
+            bootstrap_sql,
             [dataset, name, st.st_size, st.st_mtime_ns, max_ts, row_cnt],
         )
 
@@ -108,9 +95,7 @@ def load_watermarks(
             raw_dir or settings.data_raw,
             tables if tables is not None else settings.pharma_tables,
         )
-        rows = con.execute(
-            "SELECT dataset, file_name, file_size_bytes, file_mtime_ns, last_created_at, rows_processed FROM etl_watermarks"
-        ).fetchall()
+        rows = con.execute(load_sql("ops/select_watermarks.sql")).fetchall()
         return {
             r[0]: Watermark(
                 dataset=r[0],

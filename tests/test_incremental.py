@@ -3,10 +3,10 @@ from pathlib import Path
 
 import polars as pl
 
-from etl_pipeline.load import load_to_duckdb
-from etl_pipeline.transform import run_transform
-from etl_pipeline.validation import validate_raw
-from etl_pipeline.watermark import connect_duckdb
+from etl_pipeline.ops.watermark import connect_duckdb
+from etl_pipeline.pipeline.load import load_to_duckdb
+from etl_pipeline.pipeline.transform import run_transform
+from etl_pipeline.pipeline.validation import validate_raw
 
 
 def _write_csv(path: Path, rows: list[dict[str, object]]) -> None:

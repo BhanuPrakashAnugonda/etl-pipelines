@@ -3,9 +3,9 @@ from pathlib import Path
 
 import polars as pl
 
-from etl_pipeline.load import load_to_duckdb
-from etl_pipeline.transform import run_transform
-from etl_pipeline.watermark import connect_duckdb
+from etl_pipeline.ops.watermark import connect_duckdb
+from etl_pipeline.pipeline.load import load_to_duckdb
+from etl_pipeline.pipeline.transform import run_transform
 
 
 def test_canonical_author_resolution_and_scd2(tmp_path: Path) -> None:

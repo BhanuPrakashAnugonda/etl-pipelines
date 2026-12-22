@@ -12,23 +12,24 @@ import pandera.polars as pa
 import polars as pl
 from pandera.typing.polars import Series
 
-from .config import settings
-from .watermark import is_unchanged, load_watermarks
+from ..config import settings
+from ..ops.watermark import is_unchanged, load_watermarks
+from ..types import Col
 
 REQUIRED_COLUMNS = [
-    "date",
-    "tweet_id",
-    "author_id",
-    "username",
-    "tweet_text",
-    "likes_count",
-    "retweet_count",
-    "reply_count",
-    "quote_count",
-    "views_count",
-    "followers_count",
-    "verified",
-    "tweet_type",
+    Col.DATE,
+    Col.TWEET_ID,
+    Col.AUTHOR_ID,
+    Col.USERNAME,
+    Col.TWEET_TEXT,
+    Col.LIKES_COUNT,
+    Col.RETWEET_COUNT,
+    Col.REPLY_COUNT,
+    Col.QUOTE_COUNT,
+    Col.VIEWS_COUNT,
+    Col.FOLLOWERS_COUNT,
+    Col.VERIFIED,
+    Col.TWEET_TYPE,
 ]
 
 
